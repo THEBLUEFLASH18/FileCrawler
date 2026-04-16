@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>FileCrawler Web</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}" />
+  </head>
+  <body>
+    <div class="scene">
+      <header class="hero">
+        <p class="eyebrow">Search, but precise</p>
+        <h1>FileCrawler</h1>
+        <p class="tagline">Find the files that contain all your keywords.</p>
+      </header>
+
+      <main class="panel">
+        <form method="post">
+          <label class="field">
+            <span>Directory</span>
+            <input
+              type="text"
+              name="directory"
+              placeholder="/path/to/search"
+              value="{{ directory }}"
+              required
+            />
+          </label>
+
+          <label class="field">
+            <span>Keywords (use <code>--</code> between terms)</span>
+            <input
+              type="text"
+              name="keywords"
+              placeholder="invoice -- Q3 -- confidential"
+              value="{{ keywords_raw }}"
+              required
+            />
+          </label>
+
+          {% if error %}
+          <div class="notice error">{{ error }}</div>
+          {% endif %}
+          {% if status %}
+          <div class="notice ok">{{ status }}</div>
+          {% endif %}
+
+          <div class="actions">
+            <button type="submit">Run Search</button>
+            <div class="footnote">
+              PDF support: {{ "enabled" if pdf_supported else "missing PyPDF2" }}
+            </div>
+          </div>
+        </form>
+      </main>
+
+      {% if output_text %}
+      <section class="results">
+        <h2>Results</h2>
+        <pre>{{ output_text }}</pre>
+      </section>
+      {% endif %}
+    </div>
+  </body>
+</html>

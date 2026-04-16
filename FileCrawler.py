@@ -9,6 +9,9 @@
 
 import os
 import fnmatch
+import io
+import zipfile
+import xml.etree.ElementTree as ET
 
 # Attempt to import necessary libraries for PDF handling
 try:
@@ -17,12 +20,24 @@ try:
 except ImportError:
     PDF_SUPPORTED = False
 
+# Optional fallback PDF parser
+try:
+    import pypdfium2 as pdfium
+    PDFIUM_SUPPORTED = True
+except ImportError:
+    PDFIUM_SUPPORTED = False
+
 # Attempt to import colorama for colored terminal output
 try:
     from colorama import Fore, Style, init
     init(autoreset=True)
 except ImportError:
     Fore = Style = None
+
+# ========================== DOCX Handling ==========================
+DOCX_SUPPORTED = True
+DOCX_DOCUMENT_PATH = 'word/document.xml'
+DOCX_NAMESPACE = {'w': 'http://schemas.openxmlformats.org/wordprocessingml/2006/main'}
 
 # ========================== Constants ==========================
 OUTPUT_HEADER = "Search Results"
@@ -48,10 +63,11 @@ def log_error(message):
     else:
         print(f"Error: {message}")
 
-def write_and_print(out_file, message):
-    """Write the message to the output file and print to the console."""
+def write_and_print(out_file, message, print_to_console=True):
+    """Write the message to the output file and optionally print to the console."""
     out_file.write(message + "\n")
-    print(message)
+    if print_to_console:
+        print(message)
 
 # ========================== File Search ==========================
 def get_word_positions(words, search_string):
@@ -75,70 +91,188 @@ def search_text_file(filename, search_string):
 def search_pdf_file(filename, search_string):
     """Search for a string in a PDF file and return its page and word positions."""
     occurrences = []
-    if not PDF_SUPPORTED:
-        log_error("PDF support is not available. Install PyPDF2 to enable PDF search.")
+    if PDF_SUPPORTED:
+        try:
+            with open(filename, 'rb') as file:
+                reader = PyPDF2.PdfReader(file)
+                if getattr(reader, "is_encrypted", False):
+                    try:
+                        reader.decrypt("")
+                    except Exception:
+                        log_error(f"Failed to read encrypted PDF file {filename}: password required.")
+                        return occurrences
+                page_errors = False
+                for page_num, page in enumerate(reader.pages):
+                    try:
+                        text = page.extract_text()
+                    except Exception as e:
+                        page_errors = True
+                        log_error(f"Failed to read page {page_num + 1} in PDF file {filename}: {e}")
+                        continue
+                    if text:
+                        words = text.split()
+                        positions = get_word_positions(words, search_string)
+                        if positions:
+                            occurrences.append((page_num + 1, positions))
+            if not page_errors or not PDFIUM_SUPPORTED:
+                return occurrences
+            log_error(f"PyPDF2 had page errors in {filename}; trying pypdfium2 fallback.")
+        except Exception as e:
+            log_error(f"Failed to read PDF file {filename}: {e}")
+
+    if not PDFIUM_SUPPORTED:
+        if not PDF_SUPPORTED:
+            log_error("PDF support is not available. Install PyPDF2 or pypdfium2.")
         return occurrences
 
+    fallback_occurrences = []
     try:
-        with open(filename, 'rb') as file:
-            reader = PyPDF2.PdfReader(file)
-            for page_num, page in enumerate(reader.pages):
-                text = page.extract_text()
-                if text:
-                    words = text.split()
-                    positions = get_word_positions(words, search_string)
-                    if positions:
-                        occurrences.append((page_num + 1, positions))
+        pdf = pdfium.PdfDocument(filename)
+        for page_index in range(len(pdf)):
+            try:
+                page = pdf[page_index]
+                textpage = page.get_textpage()
+                text = textpage.get_text_range()
+            except Exception as e:
+                log_error(
+                    f"Failed to read page {page_index + 1} in PDF file {filename}: {e}"
+                )
+                continue
+            if text:
+                words = text.split()
+                positions = get_word_positions(words, search_string)
+                if positions:
+                    fallback_occurrences.append((page_index + 1, positions))
+        pdf.close()
     except Exception as e:
-        log_error(f"Failed to read PDF file {filename}: {e}")
+        log_error(f"Failed to read PDF file {filename} with pypdfium2: {e}")
+    return fallback_occurrences or occurrences
+
+def extract_docx_paragraphs(filename):
+    """Extract paragraph text from a DOCX file using standard libraries."""
+    paragraphs = []
+    try:
+        with zipfile.ZipFile(filename) as docx_zip:
+            if DOCX_DOCUMENT_PATH not in docx_zip.namelist():
+                return paragraphs
+            with docx_zip.open(DOCX_DOCUMENT_PATH) as xml_file:
+                tree = ET.parse(xml_file)
+                root = tree.getroot()
+                for para in root.findall('.//w:p', DOCX_NAMESPACE):
+                    texts = [node.text for node in para.findall('.//w:t', DOCX_NAMESPACE) if node.text]
+                    if texts:
+                        paragraphs.append(' '.join(texts))
+    except Exception as e:
+        log_error(f"Failed to read DOCX file {filename}: {e}")
+    return paragraphs
+
+def search_docx_file(filename, search_string):
+    """Search for a string in a DOCX file and return its line and word positions."""
+    occurrences = []
+    if not DOCX_SUPPORTED:
+        log_error("DOCX support is not available.")
+        return occurrences
+
+    paragraphs = extract_docx_paragraphs(filename)
+    for line_num, line in enumerate(paragraphs, start=1):
+        words = line.split()
+        positions = get_word_positions(words, search_string)
+        if positions:
+            occurrences.append((line_num, positions))
     return occurrences
 
-def search_files(directory, search_strings, output_file):
+def search_files_in_stream(directory, search_strings, out_file, print_to_console=True):
     """Search for strings in all readable files in the specified directory."""
     files_searched = []
     matched_directories = set()
 
+    for dirpath, _, filenames in os.walk(directory):
+        directory_match_found = False
+
+        for pattern in FILE_PATTERNS:
+            for filename in fnmatch.filter(filenames, pattern):
+                file_path = os.path.join(dirpath, filename)
+                files_searched.append(file_path)
+                occurrences_by_keyword = {}
+
+                for search_string in search_strings:
+                    lower_name = filename.lower()
+                    if lower_name.endswith('.pdf'):
+                        occurrences = search_pdf_file(file_path, search_string)
+                    elif lower_name.endswith('.docx'):
+                        occurrences = search_docx_file(file_path, search_string)
+                    else:
+                        occurrences = search_text_file(file_path, search_string)
+                    occurrences_by_keyword[search_string] = occurrences
+
+                if all(occurrences_by_keyword.values()):
+                    if not directory_match_found:
+                        matched_directories.add(dirpath)
+                        directory_match_found = True
+                    for search_string, occurrences in occurrences_by_keyword.items():
+                        log_and_print_occurrences(
+                            out_file, file_path, occurrences, search_string, print_to_console
+                        )
+
+    if DISPLAY_SUMMARY == 1:
+        write_summary(out_file, files_searched, search_strings, matched_directories, print_to_console)
+
+def search_files(directory, search_strings, output_file):
+    """Search for strings in all readable files in the specified directory."""
     with open(output_file, 'a') as out_file:
-        for dirpath, _, filenames in os.walk(directory):
-            directory_match_found = False
+        search_files_in_stream(directory, search_strings, out_file)
 
-            for pattern in FILE_PATTERNS:
-                for filename in fnmatch.filter(filenames, pattern):
-                    file_path = os.path.join(dirpath, filename)
-                    files_searched.append(file_path)
-
-                    for search_string in search_strings:
-                        occurrences = search_pdf_file(file_path, search_string) if filename.lower().endswith('.pdf') and PDF_SUPPORTED else search_text_file(file_path, search_string)
-
-                        if occurrences:
-                            if not directory_match_found:
-                                matched_directories.add(dirpath)
-                                directory_match_found = True
-                            log_and_print_occurrences(out_file, file_path, occurrences, search_string)
-
-        if DISPLAY_SUMMARY == 1:
-            write_summary(out_file, files_searched, search_strings, matched_directories)
-
-def log_and_print_occurrences(out_file, file_path, occurrences, search_string):
+def log_and_print_occurrences(out_file, file_path, occurrences, search_string, print_to_console=True):
     """Log and print occurrences of the found string in a structured format, with full file path."""
     header = f"Matches found for '{search_string}' in file: {file_path}"
-    write_and_print(out_file, header)
-    write_and_print(out_file, f"{'LINE/PAGE':<10} | {'WORD POSITIONS'}")
-    write_and_print(out_file, "-" * 30)
+    write_and_print(out_file, header, print_to_console)
+    write_and_print(out_file, f"{'LINE/PAGE':<10} | {'WORD POSITIONS'}", print_to_console)
+    write_and_print(out_file, "-" * 30, print_to_console)
 
     for index, positions in occurrences:
         out_line = f"{index:<10} | {positions}"
-        write_and_print(out_file, out_line)
-    write_and_print(out_file, "\n")
+        write_and_print(out_file, out_line, print_to_console)
+    write_and_print(out_file, "\n", print_to_console)
 
-def write_summary(out_file, files_searched, search_strings, matched_directories):
+def write_summary(out_file, files_searched, search_strings, matched_directories, print_to_console=True):
     """Write a summary of the search results."""
     summary = "\n\n" + OUTPUT_SEPARATOR + "SUMMARY OF SEARCH\n" + OUTPUT_SEPARATOR
     summary += f"Keywords Searched: {', '.join(search_strings)}\n"
     summary += f"Matched Directories: {len(matched_directories)}\n"
     summary += "Directories with Matches:\n" + "\n".join(matched_directories) + "\n"
     summary += "Files Searched:\n" + "\n".join(files_searched) + "\n"
-    write_and_print(out_file, summary)
+    write_and_print(out_file, summary, print_to_console)
+
+# ========================== Public Runner ==========================
+def run_search(directory, keywords, output_file=OUTPUT_FILE):
+    """Run a search for files that contain all keywords."""
+    if not os.path.isdir(directory):
+        log_error(f"Invalid directory: '{directory}'")
+        return False
+    if not keywords:
+        log_error("No keywords provided.")
+        return False
+
+    unique_keywords = list(dict.fromkeys(keywords))
+    with open(output_file, 'w') as f:
+        f.write(OUTPUT_HEADER + "\n" + OUTPUT_SEPARATOR)
+    search_files(directory, unique_keywords, output_file)
+    return True
+
+def run_search_to_string(directory, keywords):
+    """Run a search and return the results as a string."""
+    if not os.path.isdir(directory):
+        log_error(f"Invalid directory: '{directory}'")
+        return None
+    if not keywords:
+        log_error("No keywords provided.")
+        return None
+
+    unique_keywords = list(dict.fromkeys(keywords))
+    buffer = io.StringIO()
+    buffer.write(OUTPUT_HEADER + "\n" + OUTPUT_SEPARATOR)
+    search_files_in_stream(directory, unique_keywords, buffer, print_to_console=False)
+    return buffer.getvalue()
 
 # ========================== Input Handling ==========================
 def read_input_file(input_file):
@@ -201,10 +335,9 @@ def main():
         if directory_input or search_keywords_input:
             update_input_file(input_file, directory, unique_keywords)
 
-        # Perform searches for each unique keyword
-        for search_string in unique_keywords:
-            print(f"\nSearching for '{search_string}' in directory '{directory}'...")
-            search_files(directory, [search_string], output_file)  # Pass the current search string as a list
+        # Perform search for files that contain all unique keywords
+        print(f"\nSearching for all keywords in directory '{directory}'...")
+        search_files(directory, unique_keywords, output_file)
 
         # Ask user if they want to perform another search
         if input(ANOTHER_SEARCH_PROMPT).strip().lower() not in {'y', 'yes', ''}:
